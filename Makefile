@@ -15,10 +15,10 @@ ccflags-y := -std=gnu99 -DCONFIG_NET_SCH_DEFAULT \
 .PHONY: .always-make
 
 all:
-	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) modules
+	$(MAKE) -C $(KERNEL_DIR) M=$(CURDIR) modules
 
 clean: clean-dkms-tarball
-	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) clean
+	$(MAKE) -C $(KERNEL_DIR) M=$(CURDIR) clean
 
 load:
 	sudo insmod lotspeed.ko

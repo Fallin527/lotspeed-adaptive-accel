@@ -455,6 +455,20 @@ check_modules_loaded() {
 #   1. objtool 依赖 GLIBC_2.38 缺失 (Debian 12 为 2.36) -> 替换为系统原生 linux-kbuild objtool
 #   2. modpost 依赖 GLIBC_2.38 缺失 -> 本机 gcc 现场重新编译
 #   3. 运行内核开启了 CONFIG_DEBUG_INFO_BTF_MODULES=y 但 autoconf.h 漏定义 -> 补齐宏防止 Invalid module format
+find_native_objtool() {
+    local found=""
+    found=$(find /usr/lib/linux-kbuild-* -type f -name "objtool.real-x86" 2>/dev/null | sort -V | tail -n1 || true)
+    if [[ -n "$found" && -f "$found" ]]; then
+        echo "$found"
+        return 0
+    fi
+    found=$(find /usr/lib/linux-kbuild-* -type f -name "objtool" 2>/dev/null | sort -V | tail -n1 || true)
+    if [[ -n "$found" && -f "$found" ]]; then
+        local real_bin="${found}.real-x86"
+        [[ -f "$real_bin" ]] && echo "$real_bin" || echo "$found"
+    fi
+}
+
 fix_kernel_headers() {
     local kver kbuild
     kver=$(uname -r)
@@ -465,16 +479,17 @@ fix_kernel_headers() {
     if [[ -e "$objtool" ]]; then
         local obj_err=""
         obj_err=$("$objtool" --help 2>&1 || true)
-        if [[ "$obj_err" == *GLIBC_* ]] || ldd "$objtool" 2>&1 | grep -q "not found"; then
-            log_info "检测到 objtool Glibc 版本不匹配，切换为系统原生 kbuild objtool..."
+        if [[ "$obj_err" == *GLIBC_* || "$obj_err" == *"SRCARCH variable not defined"* ]] \
+           || ldd "$objtool" 2>&1 | grep -q "not found"; then
+            log_info "检测到 objtool 不可用或 Glibc 版本不匹配，切换为系统原生 kbuild objtool..."
             local native_obj=""
-            native_obj=$(find /usr/lib/linux-kbuild-* -type f -name objtool 2>/dev/null | sort -V | tail -n1 || true)
+            native_obj=$(find_native_objtool)
             if [[ -z "$native_obj" ]] && command -v apt-get >/dev/null 2>&1; then
                 local kbuild_pkg=""
                 kbuild_pkg=$(apt-cache pkgnames linux-kbuild- 2>/dev/null | sort -V | tail -n1 || true)
                 if [[ -n "$kbuild_pkg" ]]; then
                     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$kbuild_pkg" || true
-                    native_obj=$(find /usr/lib/linux-kbuild-* -type f -name objtool 2>/dev/null | sort -V | tail -n1 || true)
+                    native_obj=$(find_native_objtool)
                 fi
             fi
             if [[ -n "$native_obj" && -f "$native_obj" ]]; then
@@ -580,9 +595,9 @@ ccflags-y := -std=gnu99 -DCONFIG_NET_SCH_DEFAULT
 
 .PHONY: all clean
 all:
-	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) modules
+	$(MAKE) -C $(KERNEL_DIR) M=$(CURDIR) modules
 clean:
-	$(MAKE) -C $(KERNEL_DIR) M=$(PWD) clean
+	$(MAKE) -C $(KERNEL_DIR) M=$(CURDIR) clean
 MAKEFILE
     log_success "源码就绪: $INSTALL_DIR"
 }
