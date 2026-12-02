@@ -473,7 +473,7 @@ fix_kernel_headers() {
                 local kbuild_pkg=""
                 kbuild_pkg=$(apt-cache pkgnames linux-kbuild- 2>/dev/null | sort -V | tail -n1 || true)
                 if [[ -n "$kbuild_pkg" ]]; then
-                    DEBIAN_FRONTEND=noninteractive apt-get install -y "$kbuild_pkg" >/dev/null 2>&1 || true
+                    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$kbuild_pkg" || true
                     native_obj=$(find /usr/lib/linux-kbuild-* -type f -name objtool 2>/dev/null | sort -V | tail -n1 || true)
                 fi
             fi
@@ -527,9 +527,9 @@ install_dependencies() {
             curl bc iproute-tc >/dev/null 2>&1 \
             || yum install -y gcc make kernel-devel kernel-headers curl bc iproute-tc
     else
-        DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get update || true
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            gcc make curl bc iproute2 libelf-dev ca-certificates
+            gcc make dkms curl bc iproute2 libelf-dev ca-certificates
         if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
             DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 \
                 || DEBIAN_FRONTEND=noninteractive apt-get install -y linux-headers-amd64 >/dev/null 2>&1 \
@@ -605,9 +605,9 @@ install_dkms() {
 
     if ! command -v dkms >/dev/null 2>&1; then
         log_info "安装 dkms..."
-        if   command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y dkms >/dev/null 2>&1
-        elif command -v dnf     >/dev/null 2>&1; then dnf install -y dkms >/dev/null 2>&1
-        elif command -v yum     >/dev/null 2>&1; then yum install -y dkms >/dev/null 2>&1
+        if   command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dkms || true
+        elif command -v dnf     >/dev/null 2>&1; then dnf install -y dkms || true
+        elif command -v yum     >/dev/null 2>&1; then yum install -y dkms || true
         fi
         command -v dkms >/dev/null 2>&1 || { log_warn "dkms 装不上"; return 1; }
     fi
