@@ -27,13 +27,23 @@ ENV_DIR="/etc/lotspeed"
 ENV_FILE="${ENV_DIR}/env"
 MODLOAD_FILE="/etc/modules-load.d/lotspeed.conf"
 UNIT_NAME="lotspeedctl@.service"
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo /nonexistent)"
+CLOUD_KERNEL_REPO="CloudPassenger/Cloud-Kernel-BBRv3"
+CLOUD_KERNEL_VER="${CLOUD_KERNEL_VER:-6.18.15}"
+GH_PROXY="${GH_PROXY:-}"
+
+# 仅当以真实脚本文件路径执行时才将脚本目录作本地源;
+# 通过 `curl ... | sudo bash` 从 stdin 执行时, BASH_SOURCE[0] 为空,
+# 必须落到 /nonexistent, 防止误用当前工作目录 ($PWD) 下同名旧文件。
+SRC_DIR="/nonexistent"
+if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+    SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo /nonexistent)"
+fi
 
 # 命令行开关
 IFACE=""                 # --iface: 覆盖自动检测
-FORCE_KERNEL=0           # --force-kernel: 跳过内核版本硬门 (仅供测试)
+FORCE_KERNEL=0           # --force-kernel: 跳过内核版本/BBRv3 检查与自动换核 (仅供测试)
 WITH_LEGACY_AUTOTUNE=0   # --with-legacy-autotune: 装回老的 shell 自调优
-ASSUME_YES=0             # --full / -f: 不问直接装
+ASSUME_YES=0             # --full / -f / -y: 非交互, 自动确认换核与完整安装
 
 # ================= 颜色与日志 =================
 # 注意: 这里**只有一份** UI 函数。之前 print_box_* 在 install.sh 和它生成的管理
@@ -48,11 +58,47 @@ print_banner() {
     echo -e "${CYAN}== LotSpeed v${VERSION} + NeoQ v3.1 installer ==${NC}"
 }
 
+# 将 GitHub 下载地址按需拼接镜像代理前缀 (GH_PROXY)。
+gh_url() {
+    local url="$1"
+    if [[ -n "$GH_PROXY" ]]; then
+        local proxy="${GH_PROXY%/}"
+        echo "${proxy}/${url}"
+    else
+        echo "$url"
+    fi
+}
+
+# 生成二阶段续装命令提示，保留关键命令行选项。
+rerun_hint_cmd() {
+    local opts=""
+    [[ -n "$IFACE" ]] && opts="$opts --iface $IFACE"
+    [[ "$CLOUD_KERNEL_VER" != "6.18.15" ]] && opts="$opts --kernel-ver $CLOUD_KERNEL_VER"
+    [[ -n "$GH_PROXY" ]] && opts="$opts --gh-proxy $GH_PROXY"
+    [[ $ASSUME_YES -eq 1 ]] && opts="$opts -f"
+    [[ $WITH_LEGACY_AUTOTUNE -eq 1 ]] && opts="$opts --with-legacy-autotune"
+    local script_url
+    script_url=$(gh_url "https://raw.githubusercontent.com/${GITHUB_REPO}/refs/heads/${GITHUB_BRANCH}/install.sh")
+    if [[ -n "$opts" ]]; then
+        echo "curl -fsSL ${script_url} | sudo bash -s --${opts}"
+    else
+        echo "curl -fsSL ${script_url} | sudo bash"
+    fi
+}
+
 # ================= 参数解析 =================
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --iface)                 IFACE="$2"; shift 2 ;;
+            --iface)
+                [[ $# -ge 2 ]] || { log_error "--iface 需要网卡名参数"; exit 1; }
+                IFACE="$2"; shift 2 ;;
+            --kernel-ver)
+                [[ $# -ge 2 ]] || { log_error "--kernel-ver 需要版本号参数"; exit 1; }
+                CLOUD_KERNEL_VER="${2%-cloudy}"; shift 2 ;;
+            --gh-proxy)
+                [[ $# -ge 2 ]] || { log_error "--gh-proxy 需要代理 URL 参数"; exit 1; }
+                GH_PROXY="$2"; shift 2 ;;
             --force-kernel)          FORCE_KERNEL=1; shift ;;
             --with-legacy-autotune)  WITH_LEGACY_AUTOTUNE=1; shift ;;
             --full|-f|--yes|-y)      ASSUME_YES=1; shift ;;
@@ -61,11 +107,13 @@ parse_args() {
 Usage: sudo bash install.sh [options]
 
   --iface <name>            指定加速网卡 (默认: 自动取默认路由的出接口)
-  --force-kernel            跳过内核版本硬门 (6.6+), 仅供测试
+  --kernel-ver <ver>        指定替换的 Cloud-Kernel-BBRv3 版本 (默认: 6.18.15)
+  --gh-proxy <url>          指定 GitHub 下载镜像代理前缀 (也可设环境变量 GH_PROXY)
+  --force-kernel            跳过内核版本/BBRv3 检测与自动换核, 仅供测试
   --with-legacy-autotune    额外安装老的 lotspeed-autotune.sh
                             (默认不装: 它与 lotspeedctl optimize 写同一批
                              /proc/sys/net/ipv4/lotspeed/* 参数, 会互相打架)
-  --full, -f                非交互, 直接完整安装
+  --full, -f                非交互, 自动确认换核与完整安装
   --help, -h                显示本帮助
 USAGE
                 exit 0 ;;
@@ -98,34 +146,270 @@ check_system() {
     log_success "System: $OS $OS_VERSION (kernel $(uname -r), $(uname -m))"
 }
 
-# 内核版本门槛。硬门 6.6, 依据是源码里实际用到的内核 API:
-#   - lotspeed.c:2635 register_net_sysctl_sz()      -> 6.6+
-#   - lotspeed.c:212  const struct ctl_table *table -> 6.11+ (proc_handler 签名变更)
-#   - 文件头自称 "仅支持 Linux Kernel 6.18.2+"
-# 老脚本只挡 <5.0, 于是 5.x 机器一路走到 make 才炸, 用户拿到一屏编译错误。
-# 6.6-6.10 这一段过硬门但大概率编译失败, 所以单独给一条点名 const ctl_table 的警告;
-# 最终以真实编译为准, 不再多加限制。
-check_kernel() {
+# 严格内核门槛检查:
+#   1. 版本 >= 6.11 (register_net_sysctl_sz + const struct ctl_table *table)
+#   2. 具备 BBRv3 补丁 (TCP_CONG_WANTS_CE_EVENTS / .skb_marked_lost, 不在主线)
+# 不满足任一条件时:
+#   - 若目标 Cloud-Kernel-BBRv3 已装进 /boot 但尚未重启, 提示先 reboot;
+#   - 否则在 Debian/Ubuntu x86_64 上自动引导安装 Cloud-Kernel-BBRv3 (保留旧内核兜底)。
+kernel_ver_at_least() {
+    local kver="${1:-$(uname -r)}" req_maj="$2" req_min="$3"
     local kmaj kmin
-    kmaj=$(uname -r | cut -d. -f1)
-    kmin=$(uname -r | cut -d. -f2 | sed 's/[^0-9].*//')
-    : "${kmin:=0}"
+    kmaj=$(echo "$kver" | cut -d. -f1 | sed 's/[^0-9].*//')
+    kmin=$(echo "$kver" | cut -d. -f2 | sed 's/[^0-9].*//')
+    : "${kmaj:=0}" "${kmin:=0}"
+    (( kmaj > req_maj || (kmaj == req_maj && kmin >= req_min) ))
+}
 
-    if (( kmaj < 6 || (kmaj == 6 && kmin < 6) )); then
-        log_error "内核 $(uname -r) 太老: lotspeed.c 用了 register_net_sysctl_sz() (6.6+)"
-        log_error "最低要求 6.6, 推荐 6.18.x"
-        if [[ $FORCE_KERNEL -eq 1 ]]; then
-            log_warn "--force-kernel: 强行继续, 编译多半会失败"
-        else
-            log_error "确要尝试请加 --force-kernel"
+has_bbrv3_support() {
+    local kver="${1:-$(uname -r)}"
+    case "$kver" in
+        *cloudy*|*bbrv3*) return 0 ;;
+    esac
+
+    local modinfo_bin="" bbr_ver=""
+    for p in "$(command -v modinfo 2>/dev/null || true)" /sbin/modinfo /usr/sbin/modinfo; do
+        [[ -n "$p" && -x "$p" ]] && { modinfo_bin="$p"; break; }
+    done
+    if [[ -n "$modinfo_bin" ]]; then
+        bbr_ver=$("$modinfo_bin" -F version tcp_bbr 2>/dev/null || true)
+    fi
+    [[ -z "$bbr_ver" && -r /sys/module/tcp_bbr/version ]] && bbr_ver=$(cat /sys/module/tcp_bbr/version 2>/dev/null || true)
+    [[ "$bbr_ver" == 3* ]] && return 0
+
+    local tcp_h="/lib/modules/${kver}/build/include/net/tcp.h"
+    [[ -r "$tcp_h" ]] && grep -q "TCP_CONG_WANTS_CE_EVENTS" "$tcp_h" 2>/dev/null && return 0
+    return 1
+}
+
+ensure_initramfs_drivers() {
+    local modules_file="/etc/initramfs-tools/modules"
+    [[ -d /etc/initramfs-tools ]] || return 0
+    # AWS EC2 Nitro (ENA) 网卡必须打入 initramfs，防止新内核重启失联
+    if lsmod | grep -q '^ena '; then
+        grep -q '^ena$' "$modules_file" 2>/dev/null || {
+            echo "ena" >> "$modules_file"
+            log_info "检测到 AWS ENA 网卡，已将 ena 写入 $modules_file"
+        }
+    fi
+}
+
+set_grub_default_kernel() {
+    local target_kver="$1"
+    command -v update-grub >/dev/null 2>&1 || return 0
+    update-grub
+    [[ -r /boot/grub/grub.cfg ]] || {
+        log_warn "未检测到 /boot/grub/grub.cfg，请确认云厂商引导方式"
+        return 0
+    }
+
+    local first_vmlinuz="" cur_grub_def="" need_pin=0
+    first_vmlinuz=$(awk '/^[[:space:]]*linux[[:space:]]+\/boot\/vmlinuz-/{print $2; exit}' /boot/grub/grub.cfg 2>/dev/null || true)
+    cur_grub_def=$(awk -F= '/^[[:space:]]*GRUB_DEFAULT=/{gsub(/["'\'' ]/,"",$2); val=$2} END{print val}' \
+        /etc/default/grub /etc/default/grub.d/*.cfg 2>/dev/null || true)
+    [[ "$first_vmlinuz" != *"/vmlinuz-${target_kver}" ]] && need_pin=1
+    [[ -n "$cur_grub_def" && "$cur_grub_def" != "0" ]] && need_pin=1
+
+    if [[ $need_pin -eq 1 ]]; then
+        local entry_spec=""
+        entry_spec=$(awk -v kv="Linux ${target_kver}" '
+            /^submenu / {
+                if (match($0, /\$menuentry_id_option '\''[^'\'']+'\''/)) {
+                    s = substr($0, RSTART, RLENGTH)
+                    gsub(/\$menuentry_id_option '\''|'\''/, "", s)
+                    sub_id = s
+                }
+            }
+            /menuentry / && index($0, kv) && !/recovery mode/ {
+                if (match($0, /\$menuentry_id_option '\''[^'\'']+'\''/)) {
+                    e = substr($0, RSTART, RLENGTH)
+                    gsub(/\$menuentry_id_option '\''|'\''/, "", e)
+                    if (sub_id != "") print sub_id ">" e; else print e
+                    exit
+                }
+            }' /boot/grub/grub.cfg 2>/dev/null || true)
+
+        if [[ -n "$entry_spec" ]]; then
+            if grep -qE '^[[:space:]]*GRUB_DEFAULT=(saved|"saved")' /etc/default/grub 2>/dev/null \
+               && command -v grub-set-default >/dev/null 2>&1; then
+                grub-set-default "$entry_spec" || true
+                log_info "GRUB_DEFAULT=saved: 已设为启动 ${target_kver}"
+            elif [[ -d /etc/default/grub.d ]]; then
+                cat > /etc/default/grub.d/99-lotspeed-kernel.cfg << EOF
+# LotSpeed: 确保默认启动至兼容 BBRv3 内核 (${target_kver})
+GRUB_DEFAULT="${entry_spec}"
+EOF
+                update-grub
+                log_info "已写入 /etc/default/grub.d/99-lotspeed-kernel.cfg 固定默认启动项为 ${target_kver}"
+            fi
+        fi
+    fi
+
+    grep -m1 "Linux ${target_kver}" /boot/grub/grub.cfg >/dev/null 2>&1 \
+        || log_warn "GRUB 配置中未匹配到 Linux ${target_kver}，重启前请检查 /boot/grub/grub.cfg"
+}
+
+_KERNEL_WORKDIR=""
+cleanup_kernel_workdir() {
+    [[ -n "${_KERNEL_WORKDIR:-}" ]] && rm -rf "$_KERNEL_WORKDIR"
+}
+
+install_cloud_kernel() {
+    local kver="$CLOUD_KERNEL_VER"
+    local target_kver="${kver}-cloudy"
+    local img_deb="linux-image-${target_kver}_${kver}-1_amd64.deb"
+    local hdr_deb="linux-headers-${target_kver}_${kver}-1_amd64.deb"
+    local base_url
+
+    # 1. /boot 与根目录可用空间校验
+    local boot_avail root_avail
+    boot_avail=$(df -Pm /boot 2>/dev/null | awk 'NR==2{print $4}')
+    root_avail=$(df -Pm / 2>/dev/null | awk 'NR==2{print $4}')
+    if [[ -n "$boot_avail" ]] && (( boot_avail < 150 )); then
+        log_error "/boot 可用空间不足 (${boot_avail}MB < 150MB)，无法安全安装新内核（保留旧内核兜底需要足够空间）"
+        exit 1
+    fi
+    if [[ -n "$root_avail" ]] && (( root_avail < 600 )); then
+        log_error "/ 可用空间不足 (${root_avail}MB < 600MB)，请先清理磁盘后再换核"
+        exit 1
+    fi
+
+    # 2. 确保下载与 initramfs 工具就绪
+    log_info "准备依赖工具 (curl / ca-certificates / initramfs-tools)..."
+    DEBIAN_FRONTEND=noninteractive apt-get update -y || log_warn "apt-get update 返回非零，继续尝试..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        curl ca-certificates initramfs-tools
+
+    ensure_initramfs_drivers
+
+    # 3. 下载内核、头文件包及官方 SHA256SUMS
+    _KERNEL_WORKDIR=$(mktemp -d /tmp/lotspeed-kernel.XXXXXX)
+    trap cleanup_kernel_workdir EXIT
+
+    base_url=$(gh_url "https://github.com/${CLOUD_KERNEL_REPO}/releases/download/${kver}")
+    log_info "下载 Cloud-Kernel-BBRv3 (${target_kver}) 安装包..."
+    curl -fL --retry 3 -o "$_KERNEL_WORKDIR/SHA256SUMS" "${base_url}/SHA256SUMS" \
+        || { log_error "下载 SHA256SUMS 失败: ${base_url}/SHA256SUMS"; exit 1; }
+    curl -fL --retry 3 -o "$_KERNEL_WORKDIR/$img_deb" "${base_url}/${img_deb}" \
+        || { log_error "下载内核镜像包失败: ${base_url}/${img_deb}"; exit 1; }
+    curl -fL --retry 3 -o "$_KERNEL_WORKDIR/$hdr_deb" "${base_url}/${hdr_deb}" \
+        || { log_error "下载内核头文件包失败: ${base_url}/${hdr_deb}"; exit 1; }
+
+    # 4. SHA256 完整性校验
+    log_info "校验安装包 SHA256..."
+    (
+        cd "$_KERNEL_WORKDIR"
+        awk -v a="$img_deb" -v b="$hdr_deb" '$2 == a || $2 == b' SHA256SUMS > SHA256SUMS.target
+        if [[ $(wc -l < SHA256SUMS.target) -ne 2 ]]; then
+            log_error "SHA256SUMS 中未找到目标包校验条目"
             exit 1
         fi
-    elif (( kmaj == 6 && kmin < 11 )); then
-        log_warn "内核 $(uname -r): lotspeed.c:212 使用 const struct ctl_table* (6.11+),"
-        log_warn "这个内核上大概率编译失败。继续, 以真实编译结果为准。"
-    elif (( kmaj != 6 || kmin != 18 )); then
-        log_warn "内核 $(uname -r) 不是验证过的 6.18.x, 以真实编译结果为准。"
+        sha256sum -c SHA256SUMS.target
+    )
+    log_success "SHA256 校验通过"
+
+    # 5. 安装 .deb 包（刻意保留原旧内核作 GRUB 兜底）
+    log_info "安装新内核与头文件包（保留原内核作启动兜底）..."
+    if ! DEBIAN_FRONTEND=noninteractive dpkg -i "$_KERNEL_WORKDIR/$img_deb" "$_KERNEL_WORKDIR/$hdr_deb"; then
+        log_warn "dpkg 检测到未满足依赖，尝试自动修复..."
+        DEBIAN_FRONTEND=noninteractive apt-get install -f -y
     fi
+
+    # 6. 生成 / 刷新 initramfs 并校验关键产物
+    if command -v update-initramfs >/dev/null 2>&1; then
+        if [[ ! -s "/boot/initrd.img-${target_kver}" ]]; then
+            update-initramfs -c -k "${target_kver}"
+        else
+            update-initramfs -u -k "${target_kver}"
+        fi
+    elif command -v dracut >/dev/null 2>&1; then
+        dracut --force --kver "${target_kver}"
+    fi
+
+    if [[ ! -s "/boot/vmlinuz-${target_kver}" ]] || [[ ! -s "/boot/initrd.img-${target_kver}" ]]; then
+        log_error "启动文件异常: 缺少 /boot/vmlinuz-${target_kver} 或 /boot/initrd.img-${target_kver}"
+        exit 1
+    fi
+
+    # 7. 更新 GRUB 并确认默认项
+    set_grub_default_kernel "$target_kver"
+
+    cleanup_kernel_workdir
+    _KERNEL_WORKDIR=""
+    trap - EXIT
+
+    echo ""
+    log_success "阶段一完成: Cloud-Kernel-BBRv3 (${target_kver}) 已安装并设为默认引导项！"
+    echo -e "  ${YELLOW}原旧内核已保留在 GRUB 高级启动菜单中作为安全兜底。${NC}"
+    echo ""
+    echo -e "  ${CYAN}下一步 1 — 请手动执行重启切入新内核：${NC}"
+    echo -e "    reboot"
+    echo ""
+    echo -e "  ${CYAN}下一步 2 — 重启重新连接后，再次运行本脚本完成 LotSpeed + NeoQ 全量部署：${NC}"
+    echo -e "    $(rerun_hint_cmd)"
+    echo ""
+}
+
+check_kernel() {
+    local kver kmaj kmin need_upgrade=0 reason=""
+    kver=$(uname -r)
+    kmaj=$(echo "$kver" | cut -d. -f1 | sed 's/[^0-9].*//')
+    kmin=$(echo "$kver" | cut -d. -f2 | sed 's/[^0-9].*//')
+    : "${kmaj:=0}" "${kmin:=0}"
+
+    if ! kernel_ver_at_least "$kver" 6 11; then
+        need_upgrade=1
+        reason="内核版本 $kver 低于 6.11（lotspeed.c 依赖 register_net_sysctl_sz 与 6.11+ const ctl_table 接口）"
+    elif ! has_bbrv3_support "$kver"; then
+        need_upgrade=1
+        reason="内核 $kver 未检测到 BBRv3 补丁支持（缺少 TCP_CONG_WANTS_CE_EVENTS / skb_marked_lost）"
+    fi
+
+    if [[ $need_upgrade -eq 0 ]]; then
+        if (( kmaj != 6 || kmin != 18 )); then
+            log_warn "当前内核 $kver 满足 6.11+ 且含 BBRv3，但非验证过的 6.18.x，以真实编译结果为准。"
+        fi
+        return 0
+    fi
+
+    if [[ $FORCE_KERNEL -eq 1 ]]; then
+        log_warn "--force-kernel: $reason；强行继续，编译多半会失败"
+        return 0
+    fi
+
+    log_warn "$reason"
+
+    local target_kver="${CLOUD_KERNEL_VER}-cloudy"
+    if [[ -s "/boot/vmlinuz-${target_kver}" && -s "/boot/initrd.img-${target_kver}" && -d "/lib/modules/${target_kver}/build" ]]; then
+        echo ""
+        log_warn "检测到目标内核 ${target_kver} 已经安装在 /boot 中，但当前系统仍运行在旧内核 ${kver} 上！"
+        echo -e "  ${CYAN}请先执行重启切入新内核：${NC}  reboot"
+        echo -e "  ${CYAN}重启上线后再执行以下指令完成部署：${NC}"
+        echo -e "    $(rerun_hint_cmd)"
+        echo ""
+        exit 0
+    fi
+
+    if [[ "$OS" != "debian" && "$OS" != "ubuntu" ]] || [[ "$(uname -m)" != "x86_64" ]]; then
+        log_error "自动替换 Cloud-Kernel-BBRv3 仅支持 Debian / Ubuntu (x86_64 / amd64)"
+        log_error "当前系统: $OS $OS_VERSION ($(uname -m))，请手动更换兼容的 6.11+ BBRv3 内核后再安装，或加 --force-kernel 尝试强行编译"
+        exit 1
+    fi
+
+    if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi "enabled"; then
+        log_warn "检测到 Secure Boot 已开启！第三方内核与未签名 DKMS 模块可能无法通过验证。"
+        log_warn "强烈建议先关闭 Secure Boot，否则重启后可能无法从新内核引导。"
+    fi
+
+    if [[ $ASSUME_YES -eq 0 && -t 0 ]]; then
+        read -r -p "是否自动下载并安装 Cloud-Kernel-BBRv3 (${target_kver}) [保留原内核兜底]? [Y/n]: " ans
+        [[ "$ans" =~ ^[Nn]$ ]] && { log_info "已取消换核"; exit 0; }
+    else
+        log_info "自动模式：准备下载并安装 Cloud-Kernel-BBRv3 (${target_kver})..."
+    fi
+
+    install_cloud_kernel
+    exit 0
 }
 
 # 出接口自动检测。老脚本到处硬编码 eth0, 而 green1 的网卡是 ens3。
@@ -167,6 +451,75 @@ check_modules_loaded() {
     [[ "$ans" =~ ^[Yy]$ ]] || { log_info "已中止"; exit 0; }
 }
 
+# 自动排查并修复 Cloud-Kernel-BBRv3 在 Debian 12 / 异构环境下常见的三类头文件陷阱:
+#   1. objtool 依赖 GLIBC_2.38 缺失 (Debian 12 为 2.36) -> 替换为系统原生 linux-kbuild objtool
+#   2. modpost 依赖 GLIBC_2.38 缺失 -> 本机 gcc 现场重新编译
+#   3. 运行内核开启了 CONFIG_DEBUG_INFO_BTF_MODULES=y 但 autoconf.h 漏定义 -> 补齐宏防止 Invalid module format
+fix_kernel_headers() {
+    local kver kbuild
+    kver=$(uname -r)
+    kbuild="/lib/modules/${kver}/build"
+    [[ -d "$kbuild" ]] || return 0
+
+    local objtool="${kbuild}/tools/objtool/objtool"
+    if [[ -e "$objtool" ]]; then
+        local obj_err=""
+        obj_err=$("$objtool" --help 2>&1 || true)
+        if [[ "$obj_err" == *GLIBC_* ]] || ldd "$objtool" 2>&1 | grep -q "not found"; then
+            log_info "检测到 objtool Glibc 版本不匹配，切换为系统原生 kbuild objtool..."
+            local native_obj=""
+            native_obj=$(find /usr/lib/linux-kbuild-* -type f -name objtool 2>/dev/null | sort -V | tail -n1 || true)
+            if [[ -z "$native_obj" ]] && command -v apt-get >/dev/null 2>&1; then
+                local kbuild_pkg=""
+                kbuild_pkg=$(apt-cache pkgnames linux-kbuild- 2>/dev/null | sort -V | tail -n1 || true)
+                if [[ -n "$kbuild_pkg" ]]; then
+                    DEBIAN_FRONTEND=noninteractive apt-get install -y "$kbuild_pkg" >/dev/null 2>&1 || true
+                    native_obj=$(find /usr/lib/linux-kbuild-* -type f -name objtool 2>/dev/null | sort -V | tail -n1 || true)
+                fi
+            fi
+            if [[ -n "$native_obj" && -f "$native_obj" ]]; then
+                cp "$native_obj" "$objtool"
+                chmod +x "$objtool"
+                log_success "已替换原生 objtool: $native_obj"
+            else
+                log_warn "未找到可用的原生 objtool，若后续编不过请安装 linux-kbuild"
+            fi
+        fi
+    fi
+
+    local modpost_dir="${kbuild}/scripts/mod"
+    local modpost="${modpost_dir}/modpost"
+    if [[ -e "$modpost" && -f "${modpost_dir}/modpost.c" ]]; then
+        local mp_err=""
+        mp_err=$("$modpost" 2>&1 || true)
+        if [[ "$mp_err" == *GLIBC_* ]] || ldd "$modpost" 2>&1 | grep -q "not found"; then
+            log_info "检测到 modpost Glibc 版本不匹配，使用本机 gcc 现场重新编译..."
+            (
+                cd "$modpost_dir"
+                gcc -O2 -I. -I../include -o modpost modpost.c file2alias.c sumversion.c symsearch.c
+            )
+            chmod +x "$modpost"
+            log_success "modpost 本地重编完成"
+        fi
+    fi
+
+    local autoconf="${kbuild}/include/generated/autoconf.h"
+    if [[ -f "$autoconf" ]]; then
+        local btf_enabled=0
+        if [[ -r /proc/config.gz ]] && zcat /proc/config.gz 2>/dev/null | grep -q '^CONFIG_DEBUG_INFO_BTF_MODULES=y$'; then
+            btf_enabled=1
+        elif [[ -r "/boot/config-${kver}" ]] && grep -q '^CONFIG_DEBUG_INFO_BTF_MODULES=y$' "/boot/config-${kver}" 2>/dev/null; then
+            btf_enabled=1
+        fi
+        if [[ $btf_enabled -eq 1 ]] && ! grep -q 'CONFIG_DEBUG_INFO_BTF_MODULES' "$autoconf" 2>/dev/null; then
+            log_info "运行内核启用了 BTF 模块支持但头文件缺失定义，补全 autoconf.h..."
+            grep -q 'CONFIG_DEBUG_INFO_BTF ' "$autoconf" 2>/dev/null || echo "#define CONFIG_DEBUG_INFO_BTF 1" >> "$autoconf"
+            echo "#define CONFIG_DEBUG_INFO_BTF_MODULES 1" >> "$autoconf"
+            log_success "已补齐 CONFIG_DEBUG_INFO_BTF_MODULES 定义（防止 struct module 尺寸不匹配）"
+        fi
+    fi
+}
+
 install_dependencies() {
     log_info "安装编译依赖..."
     if [[ "$OS" == "centos" ]]; then
@@ -174,15 +527,22 @@ install_dependencies() {
             curl bc iproute-tc >/dev/null 2>&1 \
             || yum install -y gcc make kernel-devel kernel-headers curl bc iproute-tc
     else
-        apt-get update >/dev/null 2>&1 || true
-        apt-get install -y gcc make "linux-headers-$(uname -r)" curl bc iproute2 >/dev/null 2>&1 \
-            || apt-get install -y gcc make linux-headers-generic curl bc iproute2
+        DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc make curl bc iproute2 libelf-dev ca-certificates
+        if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 \
+                || DEBIAN_FRONTEND=noninteractive apt-get install -y linux-headers-amd64 >/dev/null 2>&1 \
+                || DEBIAN_FRONTEND=noninteractive apt-get install -y linux-headers-generic >/dev/null 2>&1 \
+                || true
+        fi
     fi
     if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
         log_error "缺少 /lib/modules/$(uname -r)/build (内核头文件), 无法编译"
         exit 1
     fi
-    log_success "依赖就绪"
+    fix_kernel_headers
+    log_success "依赖与头文件就绪"
 }
 
 # ================= 取源码 =================
@@ -192,7 +552,7 @@ fetch() {
     if [[ -f "$SRC_DIR/$name" ]]; then
         cp "$SRC_DIR/$name" "$INSTALL_DIR/$name"; return 0
     fi
-    if curl -fsSL "$RAW_BASE/$name" -o "$INSTALL_DIR/$name"; then return 0; fi
+    if curl -fsSL "$(gh_url "${RAW_BASE}/${name}")" -o "$INSTALL_DIR/$name"; then return 0; fi
     rm -f "$INSTALL_DIR/$name"
     if [[ "$required" == "1" ]]; then log_error "获取 $name 失败"; exit 1; fi
     return 1
@@ -321,10 +681,11 @@ install_lotspeedctl() {
     if [[ -d "$SRC_DIR/lotspeedctl" ]]; then
         src="$SRC_DIR/lotspeedctl"
     elif command -v go >/dev/null 2>&1 && curl -fsSL \
-         "https://github.com/${GITHUB_REPO}/archive/refs/heads/${GITHUB_BRANCH}.tar.gz" \
+         "$(gh_url "https://github.com/${GITHUB_REPO}/archive/refs/heads/${GITHUB_BRANCH}.tar.gz")" \
          | tar xz -C "$INSTALL_DIR" 2>/dev/null; then
         # 取整包而不是逐个 curl *.go: 文件清单随开发漂移, 硬编码的列表必然过期
-        src="$INSTALL_DIR/lotspeed-${GITHUB_BRANCH}/lotspeedctl"
+        local repo_base="${GITHUB_REPO##*/}"
+        src="$INSTALL_DIR/${repo_base}-${GITHUB_BRANCH}/lotspeedctl"
     fi
     if [[ -n "$src" ]] && command -v go >/dev/null 2>&1 \
        && (cd "$src" && CGO_ENABLED=0 go build -o /usr/local/bin/lotspeedctl .); then
@@ -341,7 +702,8 @@ install_lotspeedctl() {
     fi
 
     # 尝试从 GitHub 仓库自动下载预编译包
-    local bin_url="${RAW_BASE}/bin/lotspeedctl-linux-amd64"
+    local bin_url
+    bin_url=$(gh_url "${RAW_BASE}/bin/lotspeedctl-linux-amd64")
     log_info "本机无 Go 环境，尝试从 GitHub 下载预编译包: ${bin_url}"
     if curl -fsSL "$bin_url" -o /usr/local/bin/lotspeedctl 2>/dev/null; then
         chmod 755 /usr/local/bin/lotspeedctl
@@ -612,19 +974,27 @@ install_units() {
         cp "$SRC_DIR/$UNIT_NAME" "$unit"
     elif [[ -f "$SRC_DIR/lotspeedctl/$UNIT_NAME" ]]; then
         cp "$SRC_DIR/lotspeedctl/$UNIT_NAME" "$unit"
-    elif curl -fsSL "$RAW_BASE/$UNIT_NAME" -o "$unit" 2>/dev/null \
-      || curl -fsSL "$RAW_BASE/lotspeedctl/$UNIT_NAME" -o "$unit" 2>/dev/null; then
+    elif curl -fsSL "$(gh_url "${RAW_BASE}/${UNIT_NAME}")" -o "$unit" 2>/dev/null \
+      || curl -fsSL "$(gh_url "${RAW_BASE}/lotspeedctl/${UNIT_NAME}")" -o "$unit" 2>/dev/null; then
         :
     else
         rm -f "$unit"
-        log_warn "未找到 $UNIT_NAME, 跳过 systemd 安装 (该文件由另一个 agent 提供)"
+        log_warn "未找到 $UNIT_NAME, 跳过 systemd 安装"
         return 0
     fi
     systemctl daemon-reload
-    if systemctl enable "lotspeedctl@${IFACE}.service" >/dev/null 2>&1; then
-        log_success "enable lotspeedctl@${IFACE}.service (开机自启; 本次不自动 start)"
+    if [[ -x /usr/local/bin/lotspeedctl ]]; then
+        if systemctl enable --now "lotspeedctl@${IFACE}.service" >/dev/null 2>&1; then
+            log_success "已启用并启动 lotspeedctl@${IFACE}.service（NeoQ 队列与自适应控制已生效）"
+        else
+            log_warn "enable --now lotspeedctl@${IFACE}.service 失败，请执行 journalctl -u lotspeedctl@${IFACE} 排查"
+        fi
     else
-        log_warn "enable lotspeedctl@${IFACE}.service 失败"
+        if systemctl enable "lotspeedctl@${IFACE}.service" >/dev/null 2>&1; then
+            log_warn "已 enable lotspeedctl@${IFACE}.service，但因缺少 lotspeedctl 未立即启动"
+        else
+            log_warn "enable lotspeedctl@${IFACE}.service 失败"
+        fi
     fi
 }
 
@@ -659,11 +1029,14 @@ show_completion() {
         echo ""
         return 1
     fi
+    local svc_state qdisc_now
+    svc_state=$(systemctl is-active "lotspeedctl@${IFACE}.service" 2>/dev/null || echo "inactive")
+    qdisc_now=$(tc qdisc show dev "$IFACE" 2>/dev/null | head -n 1 || echo "?")
     log_success "安装完成: LotSpeed v${VERSION} + NeoQ v3.1, iface=${IFACE}"
     echo -e "  CC        已切到 lotspeed (由 ${SYSCTL_FILE} 持久化, 重启保持)"
-    echo -e "  挂 NeoQ   ${CYAN}lotspeedctl enable ${IFACE}${NC}"
-    echo -e "  状态      ${CYAN}lotspeedctl status${NC}"
-    echo -e "  自适应    ${CYAN}systemctl start lotspeedctl@${IFACE}${NC}"
+    echo -e "  队列状态  ${qdisc_now}"
+    echo -e "  守护进程  lotspeedctl@${IFACE}.service -> ${svc_state}"
+    echo -e "  查看状态  ${CYAN}lotspeedctl status${NC}"
     echo -e "  卸载      ${CYAN}lotspeed uninstall${NC}  (提示重新登录时: ${CYAN}lotspeed uninstall --finish${NC})"
     echo -e "  持久化    ${SYSCTL_FILE}  (卸载时删除)"
     echo ""

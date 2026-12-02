@@ -36,11 +36,18 @@ ls /lib/modules/$(uname -r)/build           # 必须存在: 内核头 / 构建�
 
 ---
 
-## 2. 一键安装
+## 2. 一键安装（两段式全流程）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/uk0/lotspeed/adaptive-accel/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/Fallin527/lotspeed-adaptive-accel/refs/heads/main/install.sh | sudo bash
 ```
+
+当检测到当前 VPS 内核低于 `6.11` 或不具备 BBRv3 补丁支持时（限 Debian / Ubuntu `x86_64`）：
+
+1. **阶段一（自动换核）**：检查 `/boot` 空间（≥150MB）、确保 `ena`/`virtio` 驱动打入 initramfs，从 `CloudPassenger/Cloud-Kernel-BBRv3` 下载验证过的 `6.18.15-cloudy` 内核及头文件并校验 `SHA256SUMS`，**保留原有旧内核**作 GRUB 启动兜底后提示执行 `reboot`。
+2. **阶段二（重启后续装）**：再次执行同一条一键安装命令，脚本自动修复 Debian/Ubuntu 头文件 `objtool`/`modpost` Glibc 兼容与 `CONFIG_DEBUG_INFO_BTF_MODULES` 对齐问题，完成 DKMS 编译、`lotspeedctl` 部署、`sysctl` 持久化，并通过 `systemctl enable --now` 自动挂载 NeoQ 与启动控制器。
+
+> 网络受限机器可通过 `--gh-proxy https://...` 或环境变量 `GH_PROXY=...` 指定 GitHub 下载代理。
 
 装完的落点:
 

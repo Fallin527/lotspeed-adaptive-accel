@@ -33,17 +33,17 @@
 curl -fsSL https://raw.githubusercontent.com/Fallin527/lotspeed-adaptive-accel/refs/heads/main/install.sh | sudo bash
 ```
 
-脚本只做引导:依赖检查 → 取源码 → 编译 → 安装 → sysctl → systemd。日常运维全部交给
-`lotspeedctl`。它需要 **kernel 6.6+ 且内核树带 BBRv3 补丁**和内核头文件;网卡默认取
-默认路由的出接口。
+脚本只做两段式自动化引导:严格内核/BBRv3 检测 (不符合时在 Debian/Ubuntu x86_64 上自动安装 `Cloud-Kernel-BBRv3` 并提示 `reboot`) → 自动修复头文件与依赖 → 编译安装 DKMS 模块 → 部署 `lotspeedctl` → `sysctl` → `systemd enable --now` 自动挂载并生效。日常运维全部交给 `lotspeedctl`。它需要 **kernel 6.11+ 且内核树带 BBRv3 补丁**和内核头文件;网卡默认取默认路由的出接口。
 
 ```bash
 sudo bash install.sh [options]
 
   --iface <name>          指定加速网卡 (默认自动检测)
-  --force-kernel          跳过 6.6+ 内核硬门, 仅供测试
+  --kernel-ver <ver>      指定替换的 Cloud-Kernel-BBRv3 版本 (默认: 6.18.15)
+  --gh-proxy <url>        指定 GitHub 下载镜像代理前缀 (也可设环境变量 GH_PROXY)
+  --force-kernel          跳过内核版本/BBRv3 检测与自动换核, 仅供测试
   --with-legacy-autotune  额外装老的 lotspeed-autotune.sh (默认不装, 见下)
-  --full, -f              非交互, 直接完整安装
+  --full, -f              非交互, 自动确认换核与完整安装
   --help, -h              用法
 ```
 
@@ -59,11 +59,11 @@ sudo bash install.sh [options]
 | `/etc/modules-load.d/lotspeed.conf` | 开机加载模块 |
 | `/etc/lotspeed/env` | 安装时检测到的网卡名 |
 
-启用与验证:
+验证状态 (`install.sh` 已自动执行 `systemctl enable --now` 立即挂载并启用):
 
 ```bash
-sudo systemctl enable --now lotspeedctl@ens3   # 网卡名见 /etc/lotspeed/env
 lotspeedctl status
+systemctl status lotspeedctl@ens3   # 网卡名见 /etc/lotspeed/env
 ```
 
 **DKMS 已由 `install.sh` 自动接好**(内建 `install_dkms()`,装不上才回退到一次性

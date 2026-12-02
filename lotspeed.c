@@ -854,6 +854,14 @@ static inline u32 ls_get_max_cwnd(void)
 	return READ_ONCE(ls_params.max_cwnd);
 }
 
+#ifndef TCP_ECN_OK
+#ifdef TCP_ECN_MODE_ANY
+#define TCP_ECN_OK TCP_ECN_MODE_ANY
+#else
+#define TCP_ECN_OK 1
+#endif
+#endif
+
 static inline bool ls_can_use_ecn(const struct sock *sk)
 {
 	return READ_ONCE(ls_params.ecn_enable) &&
@@ -2321,8 +2329,8 @@ static void ls_main(struct sock *sk, const struct rate_sample *rs)
 	 * ls_hist_update 内部在 hist_enable=0 时于加锁前 return,不会取锁;
 	 * 同时要求 full_bw_reached && cwnd>=32 (沿用),短/未探测连接不写。
 	 * 到期即推进时间戳 (无论是否真正写入),避免禁用时每个 ACK 重入。 */
-	if (time_after(tcp_jiffies32,
-	               ls->hist_update_stamp + LS_HIST_UPDATE_INTERVAL_SEC * HZ)) {
+	if (time_after((unsigned long)tcp_jiffies32,
+	               (unsigned long)(ls->hist_update_stamp + LS_HIST_UPDATE_INTERVAL_SEC * HZ))) {
 		ls->hist_update_stamp = tcp_jiffies32;
 		ls_hist_update(sk);
 	}

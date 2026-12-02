@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-02 install.sh 自动换核与全流程部署升级 + 6.18 源码兼容固化
+
+### 改进要点
+
+- **`lotspeed.c` Linux 6.18 原生兼容**：合入 `TCP_ECN_OK -> TCP_ECN_MODE_ANY` 向下兼容宏以及 `time_after` `(unsigned long)` 显式强转，无需安装后手工打补丁即可在 `6.18+` 内核零报错编译。
+- **严格内核检测与自动换核（两段式）**：
+  - `install.sh` 检测运行内核 `< 6.11` 或缺少 BBRv3（`cloudy`/`bbrv3`/`version=3`/`TCP_CONG_WANTS_CE_EVENTS`）时，在 Debian/Ubuntu `x86_64` 上自动部署经过验证的 `Cloud-Kernel-BBRv3`（默认锁定 `6.18.15-cloudy`，支持 `--kernel-ver` 覆盖与 `--gh-proxy` 加速）。
+  - 换核阶段强制校验 `/boot` 空间（≥150MB）与官方 `SHA256SUMS`，自动保护 AWS `ena` / `virtio` 驱动进入 initramfs，**保留原旧内核**作 GRUB 兜底；安装完成后提示手动 `reboot` 并在重启后复跑命令续装（若未重启再次运行则自动拦截提醒先 `reboot`）。
+- **第二阶段全自动排雷与开箱生效**：
+  - 修复原脚本在 `6.18.15-cloudy` 下 `apt` 强装不存在的头文件导致退出的缺陷；自动排查并修复 Debian 12 下的 `objtool` / `modpost` Glibc 2.38 冲突及 `autoconf.h` 缺失 `CONFIG_DEBUG_INFO_BTF_MODULES` 宏问题。
+  - 修复 `curl | bash` 管道运行下 `SRC_DIR` 误取 `$PWD` 及源码归档解压目录名（`lotspeed-adaptive-accel-main`）匹配错误。
+  - `install_units()` 升级为 `systemctl enable --now`，安装结束立即挂载 NeoQ 队列与启动 `lotspeedctl` 自适应调优器。
+
 ## 2026-11-22 routeCache 缓冲区钉死泄漏 (SG1/JP1 OOM) 修复
 
 ### 机理
