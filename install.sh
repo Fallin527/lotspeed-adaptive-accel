@@ -130,6 +130,28 @@ check_root() {
     fi
 }
 
+# 等待后台 apt/dpkg 进程（如开机 cloud-init / unattended-upgrades）释放锁，避免立即失败
+wait_apt_lock() {
+    command -v fuser >/dev/null 2>&1 || return 0
+    local waited=0
+    while fuser /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock >/dev/null 2>&1; do
+        if [[ $waited -eq 0 ]]; then
+            log_info "检测到后台 apt/dpkg 进程占用锁，等待释放..."
+        fi
+        if (( waited >= 180 )); then
+            log_warn "等待 apt/dpkg 锁超过 180s，继续尝试执行..."
+            break
+        fi
+        sleep 3
+        waited=$(( waited + 3 ))
+    done
+}
+
+apt_get() {
+    wait_apt_lock
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 "$@"
+}
+
 check_system() {
     if [[ -f /etc/redhat-release ]]; then
         OS="centos"
@@ -276,8 +298,8 @@ install_cloud_kernel() {
 
     # 2. 确保下载与 initramfs 工具就绪
     log_info "准备依赖工具 (curl / ca-certificates / initramfs-tools)..."
-    DEBIAN_FRONTEND=noninteractive apt-get update -y || log_warn "apt-get update 返回非零，继续尝试..."
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    apt_get update -y || log_warn "apt-get update 返回非零，继续尝试..."
+    apt_get install -y --no-install-recommends \
         curl ca-certificates initramfs-tools
 
     ensure_initramfs_drivers
@@ -310,9 +332,10 @@ install_cloud_kernel() {
 
     # 5. 安装 .deb 包（刻意保留原旧内核作 GRUB 兜底）
     log_info "安装新内核与头文件包（保留原内核作启动兜底）..."
+    wait_apt_lock
     if ! DEBIAN_FRONTEND=noninteractive dpkg -i "$_KERNEL_WORKDIR/$img_deb" "$_KERNEL_WORKDIR/$hdr_deb"; then
         log_warn "dpkg 检测到未满足依赖，尝试自动修复..."
-        DEBIAN_FRONTEND=noninteractive apt-get install -f -y
+        apt_get install -f -y
     fi
 
     # 6. 生成 / 刷新 initramfs 并校验关键产物
@@ -488,7 +511,7 @@ fix_kernel_headers() {
                 local kbuild_pkg=""
                 kbuild_pkg=$(apt-cache pkgnames linux-kbuild- 2>/dev/null | sort -V | tail -n1 || true)
                 if [[ -n "$kbuild_pkg" ]]; then
-                    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$kbuild_pkg" || true
+                    apt_get install -y --no-install-recommends "$kbuild_pkg" || true
                     native_obj=$(find_native_objtool)
                 fi
             fi
@@ -542,13 +565,13 @@ install_dependencies() {
             curl bc iproute-tc >/dev/null 2>&1 \
             || yum install -y gcc make kernel-devel kernel-headers curl bc iproute-tc
     else
-        DEBIAN_FRONTEND=noninteractive apt-get update || true
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        apt_get update || true
+        apt_get install -y --no-install-recommends \
             gcc make dkms curl bc iproute2 libelf-dev ca-certificates
         if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
-            DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 \
-                || DEBIAN_FRONTEND=noninteractive apt-get install -y linux-headers-amd64 >/dev/null 2>&1 \
-                || DEBIAN_FRONTEND=noninteractive apt-get install -y linux-headers-generic >/dev/null 2>&1 \
+            apt_get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 \
+                || apt_get install -y linux-headers-amd64 >/dev/null 2>&1 \
+                || apt_get install -y linux-headers-generic >/dev/null 2>&1 \
                 || true
         fi
     fi
@@ -620,7 +643,7 @@ install_dkms() {
 
     if ! command -v dkms >/dev/null 2>&1; then
         log_info "安装 dkms..."
-        if   command -v apt-get >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dkms || true
+        if   command -v apt-get >/dev/null 2>&1; then apt_get install -y --no-install-recommends dkms || true
         elif command -v dnf     >/dev/null 2>&1; then dnf install -y dkms || true
         elif command -v yum     >/dev/null 2>&1; then yum install -y dkms || true
         fi
