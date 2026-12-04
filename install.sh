@@ -152,6 +152,35 @@ apt_get() {
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=180 "$@"
 }
 
+# 若旧版 lotspeed DKMS 配置卡住 dpkg（如旧内核头文件触发编译失败），先摘除旧注册并恢复 dpkg
+repair_stale_dkms_dpkg() {
+    command -v dkms >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1 || return 0
+    local audit_out=""
+    audit_out=$(dpkg --audit 2>/dev/null || true)
+    [[ -n "$audit_out" ]] || return 0
+
+    local stale=0 conf
+    for conf in "/usr/src/lotspeed-${VERSION}/dkms.conf" /var/lib/dkms/lotspeed/*/source/dkms.conf; do
+        [[ -f "$conf" ]] || continue
+        if ! grep -q '_ls_autoinstall' "$conf" 2>/dev/null; then
+            stale=1
+            break
+        fi
+    done
+    [[ $stale -eq 1 ]] || return 0
+
+    log_warn "检测到旧版 lotspeed DKMS 配置阻塞 dpkg 队列，先清理旧注册并恢复 dpkg..."
+    wait_apt_lock
+    local ver_dir ver
+    for ver_dir in /var/lib/dkms/lotspeed/*/; do
+        [[ -d "$ver_dir" && ! -L "${ver_dir%/}" ]] || continue
+        ver=$(basename "$ver_dir")
+        dkms remove -m lotspeed -v "$ver" --all >/dev/null 2>&1 || true
+    done
+    dkms remove -m lotspeed -v "$VERSION" --all >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive dpkg --configure -a || true
+}
+
 check_system() {
     if [[ -f /etc/redhat-release ]]; then
         OS="centos"
@@ -298,6 +327,7 @@ install_cloud_kernel() {
 
     # 2. 确保下载与 initramfs 工具就绪
     log_info "准备依赖工具 (curl / ca-certificates / initramfs-tools)..."
+    repair_stale_dkms_dpkg
     apt_get update -y || log_warn "apt-get update 返回非零，继续尝试..."
     apt_get install -y --no-install-recommends \
         curl ca-certificates initramfs-tools
@@ -565,14 +595,14 @@ install_dependencies() {
             curl bc iproute-tc >/dev/null 2>&1 \
             || yum install -y gcc make kernel-devel kernel-headers curl bc iproute-tc
     else
+        repair_stale_dkms_dpkg
         apt_get update || true
         apt_get install -y --no-install-recommends \
             gcc make dkms curl bc iproute2 libelf-dev ca-certificates
         if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
-            apt_get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 \
-                || apt_get install -y linux-headers-amd64 >/dev/null 2>&1 \
-                || apt_get install -y linux-headers-generic >/dev/null 2>&1 \
-                || true
+            # 仅尝试匹配当前运行内核的头文件包；绝不回退装 linux-headers-amd64 / generic，
+            # 避免把非 BBRv3 发行版头文件元包带入系统并在后续 apt upgrade 时触发 DKMS 失败。
+            apt_get install -y "linux-headers-$(uname -r)" >/dev/null 2>&1 || true
         fi
     fi
     if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
@@ -662,8 +692,18 @@ install_dkms() {
     done
 
     dkms add     -m "$name" -v "$ver" >/dev/null 2>&1 || true   # 已 add 过不算错
-    dkms build   -m "$name" -v "$ver" || { log_warn "dkms build 失败, 见 /var/lib/dkms/$name/$ver/build/make.log"; return 1; }
-    dkms install -m "$name" -v "$ver" --force || { log_warn "dkms install 失败"; return 1; }
+    if ! dkms build -m "$name" -v "$ver"; then
+        log_warn "dkms build 失败, 见 /var/lib/dkms/$name/$ver/build/make.log"
+        dkms remove -m "$name" -v "$ver" --all >/dev/null 2>&1 || true
+        rm -rf "$dst"
+        return 1
+    fi
+    if ! dkms install -m "$name" -v "$ver" --force; then
+        log_warn "dkms install 失败"
+        dkms remove -m "$name" -v "$ver" --all >/dev/null 2>&1 || true
+        rm -rf "$dst"
+        return 1
+    fi
 
     # DKMS 装到 updates/dkms/, 而 depmod 的搜索顺序里 updates 先于 kernel。若
     # kernel/net/ 下还留着一份手工装的旧 .ko, 它现在被遮住、看不出问题, 但下次
